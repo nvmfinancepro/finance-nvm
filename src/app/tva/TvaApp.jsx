@@ -4,9 +4,11 @@
 // (balance + un ou plusieurs FBL3N) et complété à la main : chaque cellule accepte un montant ou
 // une somme (« 40 822,82 + 328 649,52 »). Sous le total, le contrôle avec la CA3 déposée (PDF).
 // « Exporter en Excel » rend le classeur du client : un onglet par mois et son onglet « Export »,
-// mêmes formules, puis le récapitulatif. Tout reste dans le navigateur (localStorage
-// « nvm-tva-v2 ») : rien n'est envoyé au serveur ni à une IA. Accès : session ADMIN ou CABINET,
-// ou localhost en développement.
+// mêmes formules, puis le récapitulatif. Les données sont enregistrées en base (tables tva_dossiers
+// et tva_mois, migration 048, src/lib/tva-base.js) pour les retrouver sur n'importe quel
+// ordinateur ; le navigateur en garde une copie (localStorage « nvm-tva-v2 ») qui sert sans
+// connexion. Rien n'est envoyé à une IA. Accès : session ADMIN ou CABINET, ou localhost en
+// développement (sans session : copie du navigateur seulement).
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createClient } from "@supabase/supabase-js";
 import { LogoSVG } from "@/components/ui/Logo";
@@ -14,10 +16,13 @@ import { C, Btn, Pill, KpiCard, Card, SectionHead, Info, grilleAuto } from "@/ap
 import { BASES, COLONNES, FAMILLES, GRILLE, ORDRE_Q, SPECIALES, calculerGrille, comptesConnus, controlesCa3, moisExercice, nomMois, nomMoisCourt, resumeMois } from "@/lib/tva";
 import { choisirFeuille, evaluer, lireCa3, reconnaitre } from "@/lib/tva-lecture";
 import { exporterExcel, lireFichierDepose } from "@/lib/tva-fichiers";
+import { chargerDossier, creerDossier, enregistrerDossier, enregistrerMois, garderCle, lireCleGardee, listerDossiers, moisAEnvoyer, oublierCle, supprimerMois } from "@/lib/tva-base";
+import { cleValide, deriverCle, motDePasseSolide, nouveauSel, temoin } from "@/lib/tva-chiffrement";
 
 const supabase = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY);
 const DEV = process.env.NODE_ENV !== "production";
 const CLE = "nvm-tva-v2";
+const CLE_DOSSIER = "nvm-tva-dossier"; // dossier ouvert en dernier sur cet ordinateur
 const VIDE = { config: { societe: "", debut: `${new Date().getFullYear()}-01` }, mois: {}, regles: { comptes: {}, codes: {} } };
 
 function lireStockage() {
@@ -428,6 +433,70 @@ function CodesInconnus({ v, onAffecter }) {
   );
 }
 
+// ─── Voyant d'enregistrement en base ──────────────────────────────────────────────────────────
+const ETAT_BASE = {
+  local: { texte: "Copie de ce navigateur", couleur: C.textLight, aide: "Sans connexion à un compte, les données restent dans ce navigateur. Connectez-vous pour les enregistrer en base et les retrouver sur un autre ordinateur." },
+  chargement: { texte: "Chargement…", couleur: C.textMid, aide: "Lecture du dossier enregistré en base." },
+  verrouille: { texte: "Verrouillé", couleur: C.orange, aide: "Les données en base sont chiffrées : saisissez le mot de passe du dossier pour les ouvrir et enregistrer vos changements." },
+  ok: { texte: "Enregistré, chiffré", couleur: C.green, aide: "Données chiffrées dans ce navigateur puis enregistrées : illisibles sur le serveur, vous les retrouvez sur un autre ordinateur avec votre compte et le mot de passe du dossier." },
+  envoi: { texte: "Enregistrement…", couleur: C.textMid, aide: "Envoi des derniers changements." },
+  erreur: { texte: "Non enregistré", couleur: C.red, aide: "La base ne répond pas : les changements sont gardés sur cet ordinateur et renvoyés au prochain changement." },
+};
+function StatutBase({ base, onReessayer }) {
+  const e = ETAT_BASE[base.etat] || ETAT_BASE.local;
+  return (
+    <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 800, color: e.couleur }} title={`${e.aide}${base.message ? ` (${base.message})` : ""}`}>
+      <span style={{ width: 8, height: 8, borderRadius: "50%", background: e.couleur }} />
+      {e.texte}
+      {base.etat === "erreur" && <button type="button" onClick={onReessayer} style={{ border: "none", background: "none", color: C.red, fontWeight: 900, textDecoration: "underline", cursor: "pointer", fontSize: 12 }}>Réessayer</button>}
+    </span>
+  );
+}
+
+// ─── Mot de passe du dossier chiffré ──────────────────────────────────────────────────────────
+function Coffre({ besoin, onCreer, onOuvrir }) {
+  const [mdp, setMdp] = useState("");
+  const [confirmation, setConfirmation] = useState("");
+  const [seSouvenir, setSeSouvenir] = useState(false);
+  const [erreur, setErreur] = useState("");
+  const [encours, setEncours] = useState(false);
+  const creation = besoin === "creer" || besoin === "nouveau";
+  const valider = async (e) => {
+    e.preventDefault();
+    setErreur("");
+    if (creation) {
+      const faible = motDePasseSolide(mdp);
+      if (faible) return setErreur(`Mot de passe trop faible : ${faible}`);
+      if (mdp !== confirmation) return setErreur("Les deux mots de passe ne sont pas identiques.");
+    }
+    setEncours(true);
+    try {
+      const r = creation ? await onCreer(mdp, seSouvenir, besoin === "nouveau") : await onOuvrir(mdp, seSouvenir);
+      if (r) setErreur(r);
+    } catch (x) { setErreur(x.message || String(x)); }
+    setEncours(false);
+  };
+  return (
+    <Card style={{ borderColor: C.orange }}>
+      <SectionHead
+        title={creation ? "Protéger le dossier par un mot de passe" : "Dossier chiffré : mot de passe"}
+        sub={creation ? "Les données sont chiffrées sur cet ordinateur avant d'être enregistrées : le serveur ne reçoit qu'un contenu illisible" : "Saisissez le mot de passe du dossier pour l'ouvrir et enregistrer vos changements"}
+        info="Chiffrement AES-256 fait dans le navigateur, avec une clé tirée de ce mot de passe (PBKDF2, 600 000 tours). Ni Supabase, ni l'hébergeur, ni NVM Finance ne peuvent lire les données. Le mot de passe n'est jamais envoyé ; « Se souvenir sur cet ordinateur » garde seulement la clé, non lisible, dans ce navigateur. Les fichiers déposés (exports, PDF) ne quittent jamais l'ordinateur : seuls les montants lus, chiffrés, sont enregistrés."
+      />
+      <form onSubmit={valider} style={{ padding: 16, display: "flex", gap: 12, flexWrap: "wrap", alignItems: "flex-end" }}>
+        <input type="password" autoComplete={creation ? "new-password" : "current-password"} value={mdp} onChange={(e) => setMdp(e.target.value)} placeholder="Mot de passe du dossier" aria-label="Mot de passe du dossier" style={{ ...champ, minWidth: 240 }} />
+        {creation && <input type="password" autoComplete="new-password" value={confirmation} onChange={(e) => setConfirmation(e.target.value)} placeholder="Confirmation" aria-label="Confirmation du mot de passe" style={{ ...champ, minWidth: 200 }} />}
+        <label style={{ fontSize: 12.5, fontWeight: 700, color: C.textMid, display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+          <input type="checkbox" checked={seSouvenir} onChange={(e) => setSeSouvenir(e.target.checked)} />Se souvenir sur cet ordinateur
+        </label>
+        <Btn small disabled={encours || !mdp}>{encours ? "Chiffrement…" : creation ? "Chiffrer et enregistrer" : "Ouvrir"}</Btn>
+        {creation && <div style={{ width: "100%", fontSize: 12.5, fontWeight: 800, color: C.red }}>Mot de passe perdu = données illisibles, personne ne peut les récupérer : gardez-le dans un gestionnaire de mots de passe.</div>}
+        {erreur && <div role="alert" style={{ width: "100%", fontSize: 12.5, fontWeight: 800, color: C.red }}>{erreur}</div>}
+      </form>
+    </Card>
+  );
+}
+
 // ─── Application ──────────────────────────────────────────────────────────────────────────────
 export default function TvaApp() {
   const [acces, setAcces] = useState("chargement"); // chargement | connexion | interdit | ok
@@ -438,6 +507,17 @@ export default function TvaApp() {
   const [lecture, setLecture] = useState(false);
   const [reglages, setReglages] = useState(false);
   const [exportMsg, setExportMsg] = useState("");
+  // Enregistrement en base, chiffré : etat local (pas de session) | chargement | verrouille (mot de
+  // passe à saisir ou à créer, `besoin`) | ok | envoi | erreur.
+  const [utilisateur, setUtilisateur] = useState(null);
+  const [base, setBase] = useState({ etat: "local", besoin: null, dossiers: [], dossierId: null, message: "" });
+  const dossierRef = useRef(null);
+  const cleRef = useRef(null); // clé AES du dossier ouvert (en mémoire seulement)
+  const memoireRef = useRef(memoire);
+  const enAttente = useRef({ mois: new Set(), supprimes: new Set(), dossier: false });
+  const minuteur = useRef(null);
+  const dernierChargement = useRef(0);
+  useEffect(() => { memoireRef.current = memoire; }, [memoire]);
 
   const verifierAcces = useCallback(async () => {
     const { data: { session } } = await supabase.auth.getSession();
@@ -448,6 +528,7 @@ export default function TvaApp() {
     ]);
     const autorise = !!admin || profil?.role === "ADMIN" || profil?.role === "CABINET";
     setAcces(autorise || DEV ? "ok" : "interdit");
+    if (autorise) { setUtilisateur(session.user.id); setBase((b) => (dossierRef.current ? b : { ...b, etat: "chargement" })); }
   }, []);
   useEffect(() => {
     const { data: { subscription } } = supabase.auth.onAuthStateChange((evenement) => {
@@ -462,7 +543,136 @@ export default function TvaApp() {
     return () => window.removeEventListener("storage", autreOnglet);
   }, []);
 
-  const maj = useCallback((f) => setMemoire((m) => { const n = f(m); setStockagePlein(!ecrireStockage(n)); return n; }), []);
+  // Envoi en base, une seconde après le dernier changement : les mois modifiés ou effacés, et le
+  // dossier (société, exercice, choix retenus) s'il a changé. Tout part chiffré.
+  const envoyer = useCallback(async () => {
+    const id = dossierRef.current;
+    const cle = cleRef.current;
+    if (!id || !cle) return;
+    const { mois, supprimes, dossier } = enAttente.current;
+    enAttente.current = { mois: new Set(), supprimes: new Set(), dossier: false };
+    if (!mois.size && !supprimes.size && !dossier) return;
+    setBase((b) => ({ ...b, etat: "envoi" }));
+    const mem = memoireRef.current;
+    try {
+      for (const k of mois) if (mem.mois[k]) await enregistrerMois(supabase, id, cle, k, mem.mois[k]);
+      for (const k of supprimes) await supprimerMois(supabase, id, k);
+      if (dossier) await enregistrerDossier(supabase, id, cle, { nom: mem.config.societe || "", config: mem.config, regles: mem.regles });
+      setBase((b) => ({ ...b, etat: "ok", message: "" }));
+    } catch (e) {
+      // Rien n'est perdu : ce qui n'est pas parti sera renvoyé au prochain changement.
+      for (const k of mois) enAttente.current.mois.add(k);
+      for (const k of supprimes) enAttente.current.supprimes.add(k);
+      if (dossier) enAttente.current.dossier = true;
+      setBase((b) => ({ ...b, etat: "erreur", message: e.message || String(e) }));
+    }
+  }, []);
+  const noterChangements = useCallback((avant, apres) => {
+    if (!dossierRef.current || !cleRef.current) return;
+    const a = enAttente.current;
+    for (const k of new Set([...Object.keys(avant.mois), ...Object.keys(apres.mois)])) {
+      if (avant.mois[k] === apres.mois[k]) continue;
+      if (apres.mois[k]) { a.mois.add(k); a.supprimes.delete(k); } else { a.supprimes.add(k); a.mois.delete(k); }
+    }
+    if (avant.config !== apres.config || avant.regles !== apres.regles) a.dossier = true;
+    clearTimeout(minuteur.current);
+    minuteur.current = setTimeout(envoyer, 900);
+  }, [envoyer]);
+  const maj = useCallback((f) => setMemoire((m) => { const n = f(m); setStockagePlein(!ecrireStockage(n)); noterChangements(m, n); return n; }), [noterChangements]);
+
+  // Dossier déverrouillé : lecture et déchiffrement, complétés par ce que ce navigateur avait gardé
+  // s'il était le dernier à avoir ce dossier ouvert (sinon sa copie est mise de côté puis remplacée).
+  const ouvrirAvecCle = useCallback(async (id, cle, dossiers) => {
+    const local = memoireRef.current;
+    const { entete, mois } = await chargerDossier(supabase, id, cle);
+    const memeDossier = (() => { try { return window.localStorage.getItem(CLE_DOSSIER) === id; } catch { return false; } })();
+    const aEnvoyer = memeDossier ? moisAEnvoyer(local.mois, mois) : [];
+    if (!memeDossier && Object.keys(local.mois).length) { try { window.localStorage.setItem(`${CLE}-sauvegarde`, JSON.stringify(local)); } catch { /* copie de secours seulement */ } }
+    for (const k of aEnvoyer) await enregistrerMois(supabase, id, cle, k, local.mois[k]);
+    const memoireBase = { config: { ...VIDE.config, ...(entete?.config || {}) }, regles: { ...VIDE.regles, ...(entete?.regles || {}) }, mois: { ...mois, ...Object.fromEntries(aEnvoyer.map((k) => [k, local.mois[k]])) } };
+    try { window.localStorage.setItem(CLE_DOSSIER, id); } catch { /* préférence seulement */ }
+    dossierRef.current = id;
+    cleRef.current = cle;
+    dernierChargement.current = Date.now();
+    setMemoire(memoireBase);
+    setStockagePlein(!ecrireStockage(memoireBase));
+    setBase({ etat: "ok", besoin: null, dossiers, dossierId: id, message: "" });
+  }, []);
+
+  // Ouverture : dossier choisi, sinon le dernier ouvert sur cet ordinateur, sinon le plus récent ;
+  // sa clé est reprise si elle a été gardée sur cet ordinateur, sinon le mot de passe est demandé.
+  // Sans dossier, il faut en créer un (avec son mot de passe).
+  const preparer = useCallback(async (idVoulu = null) => {
+    try {
+      dossierRef.current = null;
+      cleRef.current = null;
+      const dossiers = await listerDossiers(supabase);
+      let id = idVoulu || (() => { try { return window.localStorage.getItem(CLE_DOSSIER); } catch { return null; } })();
+      if (!dossiers.some((d) => d.id === id)) id = dossiers[0]?.id || null;
+      if (!id) return setBase({ etat: "verrouille", besoin: "creer", dossiers, dossierId: null, message: "" });
+      const gardee = await lireCleGardee(id);
+      const d = dossiers.find((x) => x.id === id);
+      if (gardee && (await cleValide(gardee, d.temoin))) return ouvrirAvecCle(id, gardee, dossiers);
+      setBase({ etat: "verrouille", besoin: "ouvrir", dossiers, dossierId: id, message: "" });
+    } catch (e) {
+      setBase((b) => ({ ...b, etat: "erreur", message: e.message || String(e) }));
+    }
+  }, [ouvrirAvecCle]);
+  useEffect(() => {
+    if (acces !== "ok" || !utilisateur) return;
+    preparer();
+  }, [acces, utilisateur, preparer]);
+
+  // Mot de passe saisi : déverrouille le dossier, ou crée le dossier (« creer »/« nouveau ») à
+  // partir de la copie du navigateur (ou vide pour un nouveau dossier).
+  const deverrouiller = useCallback(async (motDePasse, seSouvenir) => {
+    const d = base.dossiers.find((x) => x.id === base.dossierId);
+    const cle = await deriverCle(motDePasse, d.sel);
+    if (!(await cleValide(cle, d.temoin))) return "Mot de passe incorrect.";
+    if (seSouvenir) await garderCle(d.id, cle);
+    await ouvrirAvecCle(d.id, cle, base.dossiers);
+    return null;
+  }, [base.dossiers, base.dossierId, ouvrirAvecCle]);
+  const creer = useCallback(async (motDePasse, seSouvenir, vide) => {
+    const sel = nouveauSel();
+    const cle = await deriverCle(motDePasse, sel);
+    const depart = vide ? VIDE : memoireRef.current;
+    const d = await creerDossier(supabase, { cle, sel, temoin: await temoin(cle), entete: { nom: depart.config.societe || "", config: depart.config, regles: depart.regles } });
+    for (const [k, donnees] of Object.entries(depart.mois)) if (Object.keys(donnees || {}).length) await enregistrerMois(supabase, d.id, cle, k, donnees);
+    if (seSouvenir) await garderCle(d.id, cle);
+    try { window.localStorage.setItem(CLE_DOSSIER, d.id); } catch { /* préférence seulement */ }
+    await ouvrirAvecCle(d.id, cle, [d, ...base.dossiers]);
+    return null;
+  }, [base.dossiers, ouvrirAvecCle]);
+  // Verrouiller : la clé est oubliée sur cet ordinateur ; « effacer » retire aussi la copie locale.
+  const verrouiller = useCallback(async (effacerCopie) => {
+    await envoyer();
+    if (base.dossierId) await oublierCle(base.dossierId);
+    dossierRef.current = null;
+    cleRef.current = null;
+    if (effacerCopie) { try { window.localStorage.removeItem(CLE); window.localStorage.removeItem(`${CLE}-sauvegarde`); } catch { /* rien à effacer */ } setMemoire(VIDE); }
+    setBase((b) => ({ ...b, etat: "verrouille", besoin: "ouvrir" }));
+  }, [base.dossierId, envoyer]);
+
+  // Retour sur la page (autre ordinateur ou autre onglet entre-temps) : la base est relue, si rien
+  // n'attend d'être envoyé.
+  useEffect(() => {
+    const relire = async () => {
+      const id = dossierRef.current;
+      const cle = cleRef.current;
+      const a = enAttente.current;
+      if (!id || !cle || a.mois.size || a.supprimes.size || a.dossier || Date.now() - dernierChargement.current < 20000) return;
+      try {
+        const { entete, mois } = await chargerDossier(supabase, id, cle);
+        dernierChargement.current = Date.now();
+        const n = { config: { ...VIDE.config, ...(entete?.config || {}) }, regles: { ...VIDE.regles, ...(entete?.regles || {}) }, mois };
+        setMemoire(n);
+        ecrireStockage(n);
+      } catch { /* hors ligne : on garde l'écran tel quel */ }
+    };
+    window.addEventListener("focus", relire);
+    return () => window.removeEventListener("focus", relire);
+  }, []);
   const moisListe = useMemo(() => moisExercice(memoire.config.debut), [memoire.config.debut]);
   const resumes = useMemo(() => Object.fromEntries(moisListe.map((k) => [k, resumeMois(memoire.mois[k], memoire.regles)])), [moisListe, memoire.mois, memoire.regles]);
   // Mois affiché : celui choisi, sinon le dernier qui a des fichiers, sinon le premier de l'exercice.
@@ -473,7 +683,7 @@ export default function TvaApp() {
   const controles = useMemo(() => controlesCa3(g, m.ca3), [g, m.ca3]);
   const connus = useMemo(() => comptesConnus(memoire.mois, cle), [memoire.mois, cle]);
 
-  const majMois = (f) => maj((mem) => ({ ...mem, mois: { ...mem.mois, [cle]: f(mem.mois[cle] || {}) } }));
+  const majMois = (f) => maj((mem) => ({ ...mem, mois: { ...mem.mois, [cle]: { ...f(mem.mois[cle] || {}), majLe: new Date().toISOString() } } }));
 
   const deposer = async (fichiers) => {
     setLecture(true);
@@ -542,7 +752,7 @@ export default function TvaApp() {
     if (Object.keys(ca3ParMois).length) {
       maj((mem) => {
         const mois = { ...mem.mois };
-        for (const [k, c] of Object.entries(ca3ParMois)) mois[k] = { ...(mois[k] || {}), ca3: c };
+        for (const [k, c] of Object.entries(ca3ParMois)) mois[k] = { ...(mois[k] || {}), ca3: c, majLe: new Date().toISOString() };
         return { ...mem, mois };
       });
     }
@@ -601,6 +811,12 @@ export default function TvaApp() {
           <div style={{ fontSize: 17, fontWeight: 900 }}>Rapprochement CA / CA3</div>
           <div style={{ fontSize: 12.5, fontWeight: 700, color: C.textMid }}>{memoire.config.societe || "Société à renseigner dans les réglages"}</div>
         </div>
+        <StatutBase base={base} onReessayer={() => (dossierRef.current ? envoyer() : preparer())} />
+        {base.dossiers.length > 1 && (
+          <select value={base.dossierId || ""} onChange={async (e) => { await envoyer(); preparer(e.target.value); }} aria-label="Dossier" style={{ ...champ, padding: "6px 8px", fontSize: 12.5 }}>
+            {base.dossiers.map((d) => <option key={d.id} value={d.id}>{d.nom || "Dossier sans nom"}</option>)}
+          </select>
+        )}
         <Btn variant="ghost" small onClick={() => setReglages(!reglages)}>Réglages</Btn>
         <Btn small onClick={exporter}>Exporter en Excel</Btn>
       </header>
@@ -619,9 +835,18 @@ export default function TvaApp() {
                 Premier mois de l’exercice
                 <input type="month" value={memoire.config.debut} onChange={(e) => e.target.value && maj((mem) => ({ ...mem, config: { ...mem.config, debut: e.target.value } }))} style={{ ...champ, textTransform: "none", letterSpacing: 0 }} />
               </label>
+              {base.etat === "ok" && (
+                <>
+                  <Btn small variant="ghost" onClick={async () => { await envoyer(); dossierRef.current = null; cleRef.current = null; setBase((b) => ({ ...b, etat: "verrouille", besoin: "nouveau" })); setReglages(false); }}>Nouveau dossier (autre société)</Btn>
+                  <Btn small variant="ghost" onClick={() => { verrouiller(false); setReglages(false); }}>Verrouiller sur cet ordinateur</Btn>
+                  <Btn small variant="ghost" onClick={() => { verrouiller(true); setReglages(false); }}>Verrouiller et effacer la copie de cet ordinateur</Btn>
+                </>
+              )}
             </div>
           </Card>
         )}
+
+        {base.etat === "verrouille" && <Coffre key={`${base.besoin}-${base.dossierId || ""}`} besoin={base.besoin} onCreer={creer} onOuvrir={deverrouiller} />}
 
         <nav aria-label="Mois de l'exercice" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
           {moisListe.map((k) => {
