@@ -260,7 +260,8 @@ export function calculerGrille(m, regles = {}, comptes = null) {
 }
 
 // ─── Contrôle avec la CA3 déposée ─────────────────────────────────────────────────────────────
-// Totaux du tableau face aux cases de la CA3 (bases puis TVA) et lignes B5 / F8 / A3.
+// Totaux du tableau face aux cases de la CA3 (bases puis TVA) et lignes B5 / F8. La case A3 n'y est
+// pas (retirée à la demande du client, 2 déc. 2026) : son contrôle est la colonne G de la ligne F8.
 export const CONTROLES = [
   { case: "9B", libelle: "Base 10 %", lettre: "C" },
   { case: "09", libelle: "Base 5,5 %", lettre: "E" },
@@ -270,7 +271,6 @@ export const CONTROLES = [
   { case: "E2", libelle: "Autres opérations non imposables", lettre: "N" },
   { case: "B5", libelle: "Régularisations (opérations taxées)", speciale: "b5", lettre: "R" },
   { case: "F8", libelle: "Régularisations (opérations non taxées)", speciale: "f8", lettre: "R" },
-  { case: "A3", libelle: "Achats de services autoliquidés", a3: true },
   { case: "9B", libelle: "TVA 10 %", lettre: "D", taxe: true },
   { case: "09", libelle: "TVA 5,5 %", lettre: "F", taxe: true },
   { case: "08", libelle: "TVA 20 %", lettre: "J", taxe: true },
@@ -280,8 +280,7 @@ export function controlesCa3(g, ca3) {
   const taxes = ca3?.taxes || {};
   return CONTROLES.map((c) => {
     let calc;
-    if (c.a3) calc = arrondi((g.parId.l02.cells.I.valeur || 0) + (g.parId.l3b.cells.G.valeur || 0));
-    else if (c.speciale === "b5") calc = arrondi(["C", "E", "I"].reduce((s, k) => s + g.parId.b5.cells[k].valeur, 0));
+    if (c.speciale === "b5") calc = arrondi(["C", "E", "I"].reduce((s, k) => s + g.parId.b5.cells[k].valeur, 0));
     else if (c.speciale) calc = g.parId[c.speciale].cells[c.lettre].valeur;
     else calc = g.total[c.lettre];
     const declare = c.taxe ? taxes[c.case] ?? null : cases[c.case] ?? null;

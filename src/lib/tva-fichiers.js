@@ -196,7 +196,7 @@ function ongletMois(cle, m, regles, comptes, societe, exp) {
   ["Case", "Libellé", "Tableau", "CA3 déposée", "Écart (CA3 − tableau)"].forEach((t, j) => poser(ws, `${"ABCDE"[j]}${r}`, t));
   r++;
   for (const c of controles) {
-    const ref = c.a3 ? `I${rangDe.l02}+G${rangDe.l3b}` : c.speciale ? `${c.lettre}${rangDe[c.speciale]}` : `${c.lettre}${T}`;
+    const ref = c.speciale === "b5" ? `C${rangDe.b5}+E${rangDe.b5}+I${rangDe.b5}` : c.speciale ? `${c.lettre}${rangDe[c.speciale]}` : `${c.lettre}${T}`;
     poser(ws, `A${r}`, c.case); poser(ws, `B${r}`, c.libelle);
     poser(ws, `C${r}`, c.calc, { f: ref });
     if (c.declare != null) { poser(ws, `D${r}`, c.declare); poser(ws, `E${r}`, c.ecart, { f: `D${r}-C${r}` }); }

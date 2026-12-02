@@ -380,7 +380,7 @@ function Tableau({ g, ca3, connus, aucunAutreMois, onSaisir, onNoter, onClasser 
 function Controle({ controles, ca3 }) {
   return (
     <Card>
-      <SectionHead title="Contrôle avec la CA3" sub={ca3 ? `${ca3.fichier} · ${controles.filter((c) => c.statut === "ok").length} / ${controles.length} rapprochés` : "Déposez le PDF de la CA3 pour comparer"} info="Totaux du tableau face aux cases de la CA3 déposée. B5 : colonnes C + E + I de la ligne « ligne B5 » ; F8 : colonne R de la ligne « ligne F8 ». A3 : bases 3A + 3B (+ 3C) de « LIGNE 02 + 02A » + avoirs de la ligne « prestataires non établis ». La CA3 est déclarée en euros entiers : jusqu'à 1 € d'écart (2 € sur la TVA), c'est son arrondi, marqué ✓." />
+      <SectionHead title="Contrôle avec la CA3" sub={ca3 ? `${ca3.fichier} · ${controles.filter((c) => c.statut === "ok").length} / ${controles.length} rapprochés` : "Déposez le PDF de la CA3 pour comparer"} info="Totaux du tableau face aux cases de la CA3 déposée. B5 : colonnes C + E + I de la ligne « ligne B5 » ; F8 : colonne R de la ligne « ligne F8 ». Le contrôle de la case A3 est dans le tableau : colonne G de la ligne « ligne F8 », qui doit être proche de 0. La CA3 est déclarée en euros entiers : jusqu'à 1 € d'écart (2 € sur la TVA), c'est son arrondi, marqué ✓." />
       <div style={{ overflowX: "auto" }}>
         <table style={{ width: "100%", borderCollapse: "collapse" }}>
           <thead><tr>{["Case", "Libellé", "Tableau", "CA3 déposée", "Écart"].map((t, i) => <th key={t} style={{ ...th, position: "static", textAlign: i < 2 ? "left" : "right" }}>{t}</th>)}</tr></thead>
